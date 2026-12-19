@@ -298,6 +298,68 @@ export async function ownsActiveChannelTurn(
   }
 }
 
+type DaemonLock = { pid: number; listen: string; serverId: string; ownerEndpoint?: string };
+type WorkerOwnerRecord = { pid: number; supervisorPid: number; serverId: string; ownerEndpoint: string; startedAt: string };
+
+function isRunning(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function readWorkerOwnerRecord(home: string, lock: DaemonLock): Promise<WorkerOwnerRecord | undefined> {
+  let record: Partial<WorkerOwnerRecord>;
+  try {
+    record = JSON.parse(await readFile(join(home, 'worker-owner-endpoint.json'), 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+  if (
+    !Number.isSafeInteger(record?.pid) ||
+    record.supervisorPid !== lock.pid ||
+    record.serverId !== lock.serverId ||
+    typeof record.ownerEndpoint !== 'string' ||
+    !record.ownerEndpoint ||
+    typeof record.startedAt !== 'string' ||
+    !isRunning(record.pid!)
+  ) {
+    return undefined;
+  }
+  return record as WorkerOwnerRecord;
+}
+
+async function readDaemonState(home: string) {
+  const lock = JSON.parse(await readFile(join(home, 'paseo.pid'), 'utf8')) as DaemonLock;
+  if (!Number.isSafeInteger(lock.pid) || !lock.listen || !lock.serverId) throw new Error('Paseo daemon 尚未就绪。');
+  // Paseo 0.22.0 的 TCP 监听不再接受本地凭据；旧版 supervisor 不在 paseo.pid 写 ownerEndpoint，
+  // 由其 worker 另行发布到 worker-owner-endpoint.json。
+  const worker = lock.ownerEndpoint ? undefined : await readWorkerOwnerRecord(home, lock);
+  const ownerEndpoint = lock.ownerEndpoint || worker?.ownerEndpoint;
+  return {
+    address: ownerEndpoint ? `unix://${ownerEndpoint}` : lock.listen,
+    owner: Boolean(ownerEndpoint),
+    identity: JSON.stringify([
+      lock.pid, lock.serverId, lock.listen, lock.ownerEndpoint, worker?.pid, worker?.startedAt, worker?.ownerEndpoint,
+    ]),
+  };
+}
+
+export async function resolveDaemonTarget(home: string) {
+  const initial = await readDaemonState(home);
+  return {
+    address: initial.address,
+    async credential(): Promise<string | undefined> {
+      if ((await readDaemonState(home)).identity !== initial.identity) throw new Error('Paseo daemon 已重启，请重连。');
+      if (initial.owner) return undefined;
+      return (await readFile(join(home, 'local-credential'), 'utf8')).trim();
+    },
+  };
+}
+
 export class PaseoHost {
   readonly #home: string;
   readonly #api?: PaseoApi;
@@ -329,14 +391,9 @@ export class PaseoHost {
   async #withApi<T>(action: (api: PaseoApi, inspect?: InspectWorkspaceRecovery) => Promise<T>): Promise<T> {
     this.#stop.signal.throwIfAborted();
     if (this.#api) return action(this.#api, this.#inspectWorkspaceRecovery);
-    const lockFile = join(this.#home, 'paseo.pid');
-    const readLock = async () =>
-      JSON.parse(await readFile(lockFile, 'utf8')) as { pid: number; listen: string; serverId: string };
-    const lock = await readLock();
+    const target = await resolveDaemonTarget(this.#home);
     this.#stop.signal.throwIfAborted();
-    if (!Number.isSafeInteger(lock.pid) || !lock.listen || !lock.serverId)
-      throw new Error('Paseo daemon 尚未就绪。');
-    const client = createHostClient(lock.listen, {
+    const client = createHostClient(target.address, {
       clientId: 'paseo-channel',
       clientType: 'cli',
       appVersion: '0.19.3',
@@ -344,16 +401,9 @@ export class PaseoHost {
       connectTimeoutMs: 8000,
       reconnect: { enabled: false },
       localCredential: async () => {
-        const current = await readLock();
+        const credential = await target.credential();
         this.#stop.signal.throwIfAborted();
-        if (
-          current.pid !== lock.pid ||
-          current.serverId !== lock.serverId ||
-          current.listen !== lock.listen
-        ) {
-          throw new Error('Paseo daemon 已重启，请重连。');
-        }
-        return (await readFile(join(this.#home, 'local-credential'), 'utf8')).trim();
+        return credential;
       },
     });
     this.#clients.add(client);
